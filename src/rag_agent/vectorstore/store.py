@@ -8,11 +8,11 @@ initialisation, ingestion, duplicate detection, and retrieval.
 
 PEP 8 | OOP | Single Responsibility
 """
-
 from __future__ import annotations
 
-import hashlib
+import chromadb
 from pathlib import Path
+import hashlib
 
 from loguru import logger
 
@@ -60,20 +60,25 @@ class VectorStoreManager:
     # -----------------------------------------------------------------------
 
     def _initialise(self) -> None:
-        """
-        Create or connect to the persistent ChromaDB client and collection.
+        try:
+            db_path = Path(self._settings.chroma_db_path)
+            db_path.mkdir(parents=True, exist_ok=True)
 
-        Creates the chroma_db_path directory if it does not exist.
-        Uses PersistentClient so data survives between application restarts.
+            self._client = chromadb.PersistentClient(path=str(db_path))
+            self._collection = self._client.get_or_create_collection(
+                name=self._settings.chroma_collection_name,
+                metadata={"hnsw:space": "cosine"},
+            )
 
-        Called automatically during __init__. Should not be called directly.
+            logger.info(
+                f"ChromaDB initialised: {self._settings.chroma_collection_name}"
+            )
 
-        Raises
-        ------
-        RuntimeError
-            If ChromaDB cannot be initialised at the configured path.
-        """
-        # TODO: implement
+        except Exception as e:
+            raise RuntimeError(f"Failed to initialise ChromaDB: {e}") from e
+    
+    
+    
         # 1. Ensure Path(self._settings.chroma_db_path).mkdir(parents=True, exist_ok=True)
         # 2. chromadb.PersistentClient(path=self._settings.chroma_db_path)
         # 3. client.get_or_create_collection(
@@ -81,7 +86,7 @@ class VectorStoreManager:
         #        metadata={"hnsw:space": "cosine"}   # cosine similarity
         #    )
         # 4. Log successful initialisation with collection name and item count
-        raise NotImplementedError
+        
 
     # -----------------------------------------------------------------------
     # Duplicate Detection
@@ -112,6 +117,10 @@ class VectorStoreManager:
         return hashlib.sha256(content.encode()).hexdigest()[:16]
 
     def check_duplicate(self, chunk_id: str) -> bool:
+        result = self._collection.get(ids=[chunk_id])
+        ids = result.get("ids", [])
+        return len(ids) > 0  
+    
         """
         Check whether a chunk with this ID already exists in the collection.
 
@@ -132,13 +141,70 @@ class VectorStoreManager:
         # TODO: implement
         # self._collection.get(ids=[chunk_id])
         # Return True if the result contains the ID, False otherwise
-        raise NotImplementedError
+    
 
     # -----------------------------------------------------------------------
     # Ingestion
     # -----------------------------------------------------------------------
 
     def ingest(self, chunks: list[DocumentChunk]) -> IngestionResult:
+        """
+        Embed and store a list of DocumentChunks in ChromaDB.
+
+        Checks each chunk for duplicates before embedding. Skips duplicates
+        silently and records the count in the returned IngestionResult.
+        """
+        result = IngestionResult()
+        batch_size = 100
+
+        pending_chunks: list[DocumentChunk] = []
+
+        def flush_batch(batch: list[DocumentChunk]) -> None:
+            if not batch:
+                return
+
+            texts = [chunk.chunk_text for chunk in batch]
+            embeddings = self._embeddings.embed_documents(texts)
+
+            self._collection.upsert(
+                ids=[chunk.chunk_id for chunk in batch],
+                embeddings=embeddings,
+                documents=texts,
+                metadatas=[chunk.metadata.to_dict() for chunk in batch],
+            )
+
+        for chunk in chunks:
+            try:
+                if self.check_duplicate(chunk.chunk_id):
+                    result.skipped += 1
+                    continue
+
+                pending_chunks.append(chunk)
+
+                if len(pending_chunks) >= batch_size:
+                    flush_batch(pending_chunks)
+                    result.ingested += len(pending_chunks)
+                    pending_chunks = []
+
+            except Exception as e:
+                logger.error(f"Error ingesting chunk {chunk.chunk_id}: {e}")
+                result.errors += 1
+
+        if pending_chunks:
+            try:
+                flush_batch(pending_chunks)
+                result.ingested += len(pending_chunks)
+            except Exception as e:
+                logger.error(f"Error flushing final batch: {e}")
+                result.errors += len(pending_chunks)
+
+        logger.info(
+            f"Ingestion complete — ingested: {result.ingested}, "
+            f"skipped: {result.skipped}, errors: {result.errors}"
+        )
+        return result
+
+
         """
         Embed and store a list of DocumentChunks in ChromaDB.
 
@@ -179,7 +245,7 @@ class VectorStoreManager:
         #     )
         #   - result.ingested += 1
         # Log summary and return result
-        raise NotImplementedError
+
 
     # -----------------------------------------------------------------------
     # Retrieval
@@ -192,6 +258,56 @@ class VectorStoreManager:
         topic_filter: str | None = None,
         difficulty_filter: str | None = None,
     ) -> list[RetrievedChunk]:
+        
+        k = k or self._settings.retrieval_k
+
+        where_filter = None
+        filters = {}
+
+        if topic_filter:
+            filters["topic"] = topic_filter
+        if difficulty_filter:
+            filters["difficulty"] = difficulty_filter
+
+        if len(filters) == 1:
+            where_filter = filters
+        elif len(filters) > 1:
+            where_filter = {"$and": [{k: v} for k, v in filters.items()]}
+
+        query_embedding = self._embeddings.embed_query(query_text)
+
+        raw = self._collection.query(
+            query_embeddings=[query_embedding],
+            n_results=k,
+            where=where_filter,
+            include=["documents", "metadatas", "distances"],
+        )
+
+        retrieved = []
+
+        ids = raw.get("ids", [[]])[0]
+        documents = raw.get("documents", [[]])[0]
+        metadatas = raw.get("metadatas", [[]])[0]
+        distances = raw.get("distances", [[]])[0]
+
+        for chunk_id, doc, meta, distance in zip(ids, documents, metadatas, distances):
+            score = 1.0 - distance
+
+            if score < self._settings.similarity_threshold:
+                continue
+
+            retrieved.append(
+                RetrievedChunk(
+                    chunk_id=chunk_id,
+                    chunk_text=doc,
+                    metadata=ChunkMetadata(**meta),
+                    score=score,
+                )
+            )
+
+        retrieved.sort(key=lambda c: c.score, reverse=True)
+
+        return retrieved
         """
         Retrieve the top-k most relevant chunks for a query.
 
@@ -235,13 +351,29 @@ class VectorStoreManager:
         # Convert distances to similarity scores: score = 1 - distance (for cosine)
         # Filter out chunks below self._settings.similarity_threshold
         # Return list of RetrievedChunk objects sorted by score descending
-        raise NotImplementedError
 
     # -----------------------------------------------------------------------
     # Corpus Inspection
     # -----------------------------------------------------------------------
 
+
     def list_documents(self) -> list[dict]:
+        result = self._collection.get(include=["metadatas"])
+        metadatas = result.get("metadatas", [])
+
+        sources: dict[str, dict] = {}
+        for meta in metadatas:
+            source = meta.get("source", "unknown")
+            if source not in sources:
+                sources[source] = {
+                    "source": source,
+                    "topic": meta.get("topic", ""),
+                    "chunk_count": 0,
+                }
+            sources[source]["chunk_count"] += 1
+
+        return sorted(sources.values(), key=lambda d: d["source"])
+    
         """
         Return a list of all unique source documents in the collection.
 
@@ -256,7 +388,7 @@ class VectorStoreManager:
         # Query all metadata from the collection
         # Group by metadata["source"] and count chunks per source
         # Return sorted list of dicts
-        raise NotImplementedError
+        
 
     def get_document_chunks(self, source: str) -> list[DocumentChunk]:
         """
@@ -272,15 +404,64 @@ class VectorStoreManager:
         Returns
         -------
         list[DocumentChunk]
-            All chunks from this source, ordered by their position
-            in the original document.
+            All chunks from this source.
         """
-        # TODO: implement
-        # self._collection.get(where={"source": source}, include=["documents", "metadatas"])
-        # Reconstruct DocumentChunk objects from results
-        raise NotImplementedError
+        result = self._collection.get(
+            where={"source": source},
+            include=["documents", "metadatas"],
+        )
+
+        chunks: list[DocumentChunk] = []
+
+        for chunk_id, doc, meta in zip(
+            result.get("ids", []),
+            result.get("documents", []),
+            result.get("metadatas", []),
+        ):
+            chunks.append(
+                DocumentChunk(
+                    chunk_id=chunk_id,
+                    chunk_text=doc,
+                    metadata=ChunkMetadata(**meta),
+                )
+            )
+
+        return chunks
+
+
 
     def get_collection_stats(self) -> dict:
+        """
+        Return summary statistics about the current collection.
+        """
+        result = self._collection.get(include=["metadatas"])
+        metadatas = result.get("metadatas", [])
+
+        topics = sorted(
+            {
+                meta.get("topic", "")
+                for meta in metadatas
+                if meta.get("topic")
+            }
+        )
+        sources = sorted(
+            {
+                meta.get("source", "")
+                for meta in metadatas
+                if meta.get("source")
+            }
+        )
+
+        bonus_topics = {"attention", "transformer", "bert", "gpt", "rag"}
+        bonus_topics_present = any(topic.lower() in bonus_topics for topic in topics)
+
+        return {
+            "total_chunks": self._collection.count(),
+            "topics": topics,
+            "sources": sources,
+            "bonus_topics_present": bonus_topics_present,
+        }
+    
         """
         Return summary statistics about the current collection.
 
@@ -293,7 +474,6 @@ class VectorStoreManager:
             bonus_topics_present (bool).
         """
         # TODO: implement
-        raise NotImplementedError
 
     def delete_document(self, source: str) -> int:
         """
@@ -309,6 +489,18 @@ class VectorStoreManager:
         int
             Number of chunks deleted.
         """
-        # TODO: implement
-        # self._collection.delete(where={"source": source})
-        raise NotImplementedError
+        existing = self._collection.get(where={"source": source}, include=[])
+
+        ids = existing.get("ids", [])
+        deleted_count = len(ids)
+
+        if deleted_count == 0:
+            return 0
+
+        self._collection.delete(where={"source": source})
+        logger.info(f"Deleted {deleted_count} chunks for source: {source}")
+        return deleted_count
+
+
+
+    

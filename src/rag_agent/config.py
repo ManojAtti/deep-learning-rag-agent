@@ -18,6 +18,7 @@ from functools import lru_cache
 from langchain_core.language_models.chat_models import BaseChatModel
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from langchain_community.embeddings import HuggingFaceEmbeddings
 
 
 # ---------------------------------------------------------------------------
@@ -265,8 +266,9 @@ class EmbeddingFactory:
         Interview talking point: local embeddings mean the corpus content
         never leaves the machine — important for proprietary datasets.
         """
-        # TODO: implement using langchain_community.embeddings.HuggingFaceEmbeddings
-        raise NotImplementedError
+        return HuggingFaceEmbeddings(
+        model_name=self._settings.embedding_model
+    )
 
     def _create_openai(self):
         """
