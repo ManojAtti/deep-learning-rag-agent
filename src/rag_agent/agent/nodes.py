@@ -12,13 +12,15 @@ PEP 8 | OOP | Single Responsibility
 
 from __future__ import annotations
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, trim_messages
-
-from rag_agent.agent.prompts import (
-    QUESTION_GENERATION_PROMPT,
-    SYSTEM_PROMPT,
+from langchain_core.messages import (
+    AIMessage,
+    HumanMessage,
+    SystemMessage,
+    trim_messages,
 )
-from rag_agent.agent.state import AgentResponse, AgentState, RetrievedChunk
+
+from rag_agent.agent.prompts import SYSTEM_PROMPT
+from rag_agent.agent.state import AgentResponse, AgentState
 from rag_agent.config import LLMFactory, get_settings
 from rag_agent.vectorstore.store import VectorStoreManager
 
@@ -55,16 +57,48 @@ def query_rewrite_node(state: AgentState) -> dict:
     dict
         Updates: original_query, rewritten_query.
     """
-    # TODO: implement
-    # 1. Extract the latest HumanMessage from state.messages as original_query
-    # 2. Build a short prompt instructing the LLM to rewrite for vector search
-    #    Keep the rewriting prompt lightweight — this adds latency
-    # 3. Call llm.invoke() with the rewrite prompt
-    # 4. Return {"original_query": original_query, "rewritten_query": rewritten}
-    #
-    # Fallback: if rewriting fails (API error, timeout), return the original
-    # query unchanged so the graph continues gracefully
-    raise NotImplementedError
+    settings = get_settings()
+    llm = LLMFactory(settings).create()
+
+    original_query = ""
+
+    for message in reversed(state.messages):
+        if isinstance(message, HumanMessage):
+            original_query = message.content.strip()
+            break
+
+    if not original_query:
+        original_query = state.original_query.strip()
+
+    if not original_query:
+        return {
+            "original_query": "",
+            "rewritten_query": "",
+        }
+
+    rewrite_prompt = (
+        "Rewrite the following user question into a short, search-friendly query "
+        "for vector retrieval over a deep learning study corpus. "
+        "Keep important technical keywords. Return only the rewritten query.\n\n"
+        f"User question: {original_query}"
+    )
+
+    try:
+        result = llm.invoke([HumanMessage(content=rewrite_prompt)])
+        rewritten = (
+            result.content.strip()
+            if hasattr(result, "content")
+            else str(result).strip()
+        )
+        if not rewritten:
+            rewritten = original_query
+    except Exception:
+        rewritten = original_query
+
+    return {
+        "original_query": original_query,
+        "rewritten_query": rewritten,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -95,16 +129,32 @@ def retrieval_node(state: AgentState) -> dict:
     dict
         Updates: retrieved_chunks, no_context_found.
     """
-    # TODO: implement
-    # 1. Instantiate VectorStoreManager (consider caching this)
-    # 2. manager.query(
-    #        query_text=state.rewritten_query,
-    #        topic_filter=state.topic_filter,
-    #        difficulty_filter=state.difficulty_filter
-    #    )
-    # 3. If result is empty: return {"retrieved_chunks": [], "no_context_found": True}
-    # 4. Otherwise: return {"retrieved_chunks": chunks, "no_context_found": False}
-    raise NotImplementedError
+    manager = VectorStoreManager()
+
+    query_text = (state.rewritten_query or state.original_query).strip()
+
+    if not query_text:
+        return {
+            "retrieved_chunks": [],
+            "no_context_found": True,
+        }
+
+    chunks = manager.query(
+        query_text=query_text,
+        topic_filter=state.topic_filter,
+        difficulty_filter=state.difficulty_filter,
+    )
+
+    if not chunks:
+        return {
+            "retrieved_chunks": [],
+            "no_context_found": True,
+        }
+
+    return {
+        "retrieved_chunks": chunks,
+        "no_context_found": False,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -165,20 +215,73 @@ def generation_node(state: AgentState) -> dict:
         }
 
     # ---- Build Context from Retrieved Chunks --------------------------------
-    # TODO: implement
-    # 1. Format retrieved chunks into a context string with citations
-    #    Each chunk should appear as: "[SOURCE: topic | file]\n{chunk_text}\n"
-    # 2. Calculate average confidence score from chunk scores
-    # 3. Build the full prompt:
-    #    - SystemMessage with SYSTEM_PROMPT
-    #    - Context message with formatted chunks
-    #    - Trimmed conversation history (trim to max_context_tokens)
-    #    - HumanMessage with original_query
-    # 4. llm.invoke(messages)
-    # 5. Construct AgentResponse with answer, sources (list of citations), confidence
-    # 6. Append AIMessage to messages
-    # 7. Return {"final_response": response, "messages": [new_ai_message]}
-    raise NotImplementedError
+    context_parts: list[str] = []
+    sources: list[str] = []
+
+    for chunk in state.retrieved_chunks:
+        citation = chunk.to_citation()
+        sources.append(citation)
+        context_parts.append(f"{citation}\n{chunk.chunk_text}")
+
+    context = "\n\n".join(context_parts)
+
+    confidence = (
+        sum(chunk.score for chunk in state.retrieved_chunks) / len(state.retrieved_chunks)
+        if state.retrieved_chunks
+        else 0.0
+    )
+
+    unique_sources = list(dict.fromkeys(sources))
+
+    try:
+        history = trim_messages(
+            state.messages,
+            max_tokens=settings.max_context_tokens,
+            token_counter=len,
+            strategy="last",
+            start_on="human",
+            include_system=True,
+            allow_partial=False,
+        )
+        history_messages = list(history)
+    except Exception:
+        history_messages = list(state.messages[-6:]) if state.messages else []
+
+    prompt_messages = [SystemMessage(content=SYSTEM_PROMPT)]
+
+    if history_messages:
+        prompt_messages.extend(history_messages)
+
+    prompt_messages.append(
+        HumanMessage(
+            content=(
+                "Use only the retrieved context below to answer the user's question. "
+                "If the answer is not supported by the context, say so clearly.\n\n"
+                f"Retrieved Context:\n{context}\n\n"
+                f"User Question: {state.original_query}"
+            )
+        )
+    )
+
+    result = llm.invoke(prompt_messages)
+    answer_text = (
+        result.content.strip()
+        if hasattr(result, "content")
+        else str(result).strip()
+    )
+
+    response = AgentResponse(
+        answer=answer_text,
+        sources=unique_sources,
+        confidence=confidence,
+        no_context_found=False,
+        rewritten_query=state.rewritten_query,
+    )
+
+    return {
+        "final_response": response,
+        "messages": [AIMessage(content=answer_text)],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -214,7 +317,6 @@ def should_retry_retrieval(state: AgentState) -> str:
     Retry logic should be limited to one attempt to prevent infinite loops.
     Track retry count in AgentState if implementing retry behaviour.
     """
-    # TODO: implement
-    # Simple version: if no_context_found → "end", else → "generate"
-    # Advanced version: track retry count, allow one retry with broader query
-    raise NotImplementedError
+    if state.no_context_found:
+        return "end"
+    return "generate"
